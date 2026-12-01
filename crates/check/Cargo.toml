@@ -1,6 +1,6 @@
 [package]
 name = "debbuild-rs-check"
-version = "0.3.0"
+version = "0.3.1"
 description = "debbuild-rs diff-stage and check: compare staged trees, and installations against dpkg"
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "debbuild-rs"
-version = "0.3.0"
+version = "0.3.1"
 description = "Build Debian packages from their debian/rules into staged trees, pack them into .deb files and install them the way dpkg does"
 edition.workspace = true
 license.workspace = true
