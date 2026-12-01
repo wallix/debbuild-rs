@@ -36,19 +36,26 @@ fn visit(
 /// None for an unversioned Provides), in stage order.
 type Answers<'a> = HashMap<&'a str, Vec<(&'a str, Option<&'a str>)>>;
 
-/// The staged package to install for `rel`: the one of that name if its version
-/// satisfies it, otherwise the first one providing it with a matching version.
-fn staged_candidate(answers: &Answers<'_>, rel: &Relation) -> Result<Option<String>> {
-    let mut found = None;
+/// Append to `cands` the staged packages that satisfy `rel` and are not in it yet: the
+/// one of that name if its version matches, then the ones providing it with a matching
+/// version, in stage order.
+fn staged_candidates(answers: &Answers<'_>, rel: &Relation, cands: &mut Vec<String>) -> Result<()> {
+    let mut found: Vec<&str> = Vec::new();
     for (name, version) in answers.get(rel.name.as_str()).map_or_default(Vec::as_slice) {
         if rel.matches(*version)? {
             if *name == rel.name {
-                return Ok(Some((*name).to_owned()));
+                found.insert(0, name);
+            } else {
+                found.push(name);
             }
-            found = found.or(Some(*name));
         }
     }
-    Ok(found.map(str::to_owned))
+    for f in found {
+        if !cands.iter().any(|c| c == f) {
+            cands.push(f.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Why a package is in the plan.
@@ -94,85 +101,305 @@ type Selection = HashMap<String, Vec<String>>;
 /// Planned package -> why it is planned.
 type Reasons = HashMap<String, Vec<Reason>>;
 
-/// The requested packages and the staged packages they need: name -> the staged
-/// packages chosen for its dependencies; why each one was selected; and the
-/// dependencies nothing satisfies. An installed package named in `replaced` does not
-/// satisfy a dependency: the plan installs another version of it.
+/// A relation of the planned package `by` with several staged alternatives.
+struct Open {
+    by: String,
+    field: &'static str,
+    relation: String,
+    /// The staged alternatives, two or more, in the order of the relation.
+    first: String,
+    rest: Vec<String>,
+}
+
+impl Open {
+    fn cands(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+}
+
+/// How a dependency is satisfied.
+enum Resolved {
+    /// By an installed package the plan keeps.
+    Installed,
+    /// By nothing.
+    Missing,
+    /// By this staged package.
+    One(String),
+    /// By any of these staged packages: the first one and the others.
+    Open(String, Vec<String>),
+}
+
+/// What the selection reads.
+struct Ctx<'a> {
+    db: &'a Database,
+    staged: &'a IndexMap<String, Package>,
+    answers: &'a Answers<'a>,
+    installed: &'a Installed,
+}
+
+/// The staged packages as the conflict checks see them; None for an invalid field,
+/// which `check_relations` reports if the package stays planned.
+type Sides = HashMap<String, Option<Side>>;
+
+/// Add to `sides` the staged packages `names` it lacks.
+fn fill_sides<'n>(ctx: &Ctx<'_>, sides: &mut Sides, names: impl IntoIterator<Item = &'n str>) {
+    for n in names {
+        if !sides.contains_key(n) {
+            let side = ctx.staged.get(n).and_then(|p| Side::planned(p).ok());
+            sides.insert(n.to_owned(), side);
+        }
+    }
+}
+
+/// How the alternatives `alts` are satisfied. A staged alternative already installed
+/// comes from the stage, as from a pinned repository, even if the plan holds another
+/// one; otherwise an installed alternative will do, unless named in `replaced`: the
+/// plan installs another version of it; otherwise a staged one is installed.
+fn resolve(ctx: &Ctx<'_>, replaced: &BTreeSet<String>, alts: &[Relation]) -> Result<Resolved> {
+    let mut cands = Vec::new();
+    for a in alts {
+        staged_candidates(ctx.answers, a, &mut cands)?;
+    }
+    if let Some(c) = cands.iter().find(|c| ctx.db.installed(c).is_some()) {
+        return Ok(Resolved::One(c.clone()));
+    }
+    let skip = |n: &str| replaced.contains(n);
+    for a in alts {
+        if ctx.db.provider_except(a, &skip)?.is_some() {
+            return Ok(Resolved::Installed);
+        }
+    }
+    Ok(match cands.as_slice() {
+        [] => Resolved::Missing,
+        [one] => Resolved::One(one.clone()),
+        [first, rest @ ..] => Resolved::Open(first.clone(), rest.to_vec()),
+    })
+}
+
+/// `c` and the staged packages it surely needs, through dependencies that resolve to
+/// one staged package, less the ones in `reasons`; None for an invalid field.
+fn surely_needed(
+    ctx: &Ctx<'_>,
+    replaced: &BTreeSet<String>,
+    reasons: &Reasons,
+    c: &str,
+) -> Option<Vec<String>> {
+    let mut out = vec![c.to_owned()];
+    let mut todo = VecDeque::from([c.to_owned()]);
+    while let Some(n) = todo.pop_front() {
+        let pkg = ctx.staged.get(&n)?;
+        for field in ["Pre-Depends", "Depends"] {
+            for alts in pkg.relations(field).ok()? {
+                if let Resolved::One(x) = resolve(ctx, replaced, &alts).ok()?
+                    && !reasons.contains_key(&x)
+                    && !out.contains(&x)
+                {
+                    out.push(x.clone());
+                    todo.push_back(x);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Record that the planned package `by` needs the staged package `c`, and follow it.
+fn need(
+    selected: &mut Selection,
+    reasons: &mut Reasons,
+    todo: &mut VecDeque<String>,
+    by: &str,
+    c: String,
+    why: Reason,
+) {
+    let r = reasons.entry(c.clone()).or_default();
+    if !r.contains(&why) {
+        r.push(why);
+    }
+    selected.entry(by.to_owned()).or_default().push(c.clone());
+    todo.push_back(c);
+}
+
+/// The alternative to take for the open relation `o`, and whether the plan already
+/// holds it. One it holds, if any. Otherwise, among the alternatives that bring no
+/// conflict into the plan so far, with the staged packages they surely need (all of
+/// them if each one does): one in `prefer`, else the one most other open relations
+/// list, the first one on a tie.
+fn settle(
+    ctx: &Ctx<'_>,
+    sides: &mut Sides,
+    replaced: &BTreeSet<String>,
+    prefer: &BTreeSet<String>,
+    reasons: &Reasons,
+    open: &VecDeque<Open>,
+    o: &Open,
+) -> (String, bool) {
+    if let Some(c) = o.cands().find(|c| reasons.contains_key(*c)) {
+        return (c.clone(), true);
+    }
+    let closures: Vec<(&String, Option<Vec<String>>)> = o
+        .cands()
+        .map(|c| (c, surely_needed(ctx, replaced, reasons, c)))
+        .collect();
+    fill_sides(ctx, sides, reasons.keys().map(String::as_str));
+    for (_, closure) in &closures {
+        fill_sides(ctx, sides, closure.iter().flatten().map(String::as_str));
+    }
+    let held: Vec<&Side> = reasons
+        .keys()
+        .filter_map(|n| sides.get(n).and_then(Option::as_ref))
+        .collect();
+    // An invalid field or version in an alternative or the packages it surely needs
+    // passes it over. In the packages held so far, an invalid field leaves that package
+    // out and an invalid version turns the filter off. check_relations and the final
+    // conflict check report them if the package stays planned.
+    let mut viable: Vec<&String> = match conflict_hits(ctx.installed, &held) {
+        Ok(before) => closures
+            .iter()
+            .filter(|(_, closure)| {
+                let Some(closure) = closure else {
+                    return false;
+                };
+                let Some(more) = closure
+                    .iter()
+                    .map(|n| sides.get(n).and_then(Option::as_ref))
+                    .collect::<Option<Vec<&Side>>>()
+                else {
+                    return false;
+                };
+                let with: Vec<&Side> = held.iter().copied().chain(more).collect();
+                conflict_hits(ctx.installed, &with).is_ok_and(|h| h.is_subset(&before))
+            })
+            .map(|(c, _)| *c)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if viable.is_empty() {
+        viable = o.cands().collect();
+    }
+    if let Some(c) = viable.iter().find(|c| prefer.contains(**c)) {
+        return ((*c).clone(), false);
+    }
+    let listed = |c: &String| open.iter().filter(|r| r.cands().any(|x| x == c)).count();
+    let (taken, _) = viable
+        .into_iter()
+        .fold((&o.first, None), |(taken, most), c| {
+            let n = listed(c);
+            if most.is_none_or(|m| n > m) {
+                (c, Some(n))
+            } else {
+                (taken, most)
+            }
+        });
+    (taken.clone(), false)
+}
+
+/// An open relation settled without the plan holding any of its alternatives.
+struct Fallback {
+    taken: String,
+    cands: Vec<String>,
+}
+
+/// What one selection found.
+struct Selected {
+    /// Selected package -> the staged packages chosen for its dependencies.
+    selection: Selection,
+    reasons: Reasons,
+    /// The dependencies nothing satisfies.
+    missing: Vec<String>,
+    fallbacks: Vec<Fallback>,
+}
+
+/// The requested packages and the staged packages they need. An installed package
+/// named in `replaced` does not satisfy a dependency: the plan installs another version
+/// of it. An open relation takes, among its alternatives that bring no conflict, one in
+/// `prefer` before any other.
 fn select(
-    db: &Database,
-    staged: &IndexMap<String, Package>,
-    answers: &Answers<'_>,
+    ctx: &Ctx<'_>,
+    sides: &mut Sides,
     requested: &[String],
     replaced: &BTreeSet<String>,
-) -> Result<(Selection, Reasons, Vec<String>)> {
-    let skip = |n: &str| replaced.contains(n);
+    prefer: &BTreeSet<String>,
+) -> Result<Selected> {
     let mut selected: Selection = HashMap::new();
     let mut reasons: Reasons = HashMap::new();
     for name in requested {
         reasons.insert(name.clone(), vec![Reason::Requested]);
     }
     let mut missing: Vec<String> = Vec::new();
+    let mut fallbacks = Vec::new();
     let mut todo: VecDeque<String> = requested.iter().cloned().collect();
-    while let Some(name) = todo.pop_front() {
-        if selected.contains_key(&name) {
-            continue;
-        }
-        let Some(pkg) = staged.get(&name) else {
-            return Err(Error::new(format!("{name} is not staged")));
-        };
-        let mut edges = Vec::new();
-        // Pre-Depends, then Depends, as Package::depends() gives them.
-        let mut relations = Vec::new();
-        for field in ["Pre-Depends", "Depends"] {
-            for alts in pkg.relations(field)? {
-                relations.push((field, alts));
+    // Relations with several staged alternatives, none of them installed: they are
+    // settled once everything else is followed.
+    let mut open: VecDeque<Open> = VecDeque::new();
+    loop {
+        while let Some(name) = todo.pop_front() {
+            if selected.contains_key(&name) {
+                continue;
             }
-        }
-        for (field, alts) in relations {
-            let mut cands = Vec::new();
-            for a in &alts {
-                if let Some(c) = staged_candidate(answers, a)? {
-                    cands.push(c);
+            let Some(pkg) = ctx.staged.get(&name) else {
+                return Err(Error::new(format!("{name} is not staged")));
+            };
+            selected.insert(name.clone(), Vec::new());
+            // Pre-Depends, then Depends, as Package::depends() gives them.
+            let mut relations = Vec::new();
+            for field in ["Pre-Depends", "Depends"] {
+                for alts in pkg.relations(field)? {
+                    relations.push((field, alts));
                 }
             }
-            // A staged alternative already installed comes from the stage, as from a
-            // pinned repository; otherwise an installed alternative the plan keeps will
-            // do; otherwise the first staged one is installed.
-            let mut choice = cands.iter().find(|c| db.installed(c).is_some()).cloned();
-            if choice.is_none() {
-                let mut satisfied = false;
-                for a in &alts {
-                    if db.provider_except(a, &skip)?.is_some() {
-                        satisfied = true;
-                        break;
+            for (field, alts) in relations {
+                let c = match resolve(ctx, replaced, &alts)? {
+                    Resolved::Installed => continue,
+                    Resolved::Missing => {
+                        missing.push(format!("{name}: {}", show_alternatives(&alts)));
+                        continue;
                     }
-                }
-                if satisfied {
-                    continue;
-                }
-                if cands.is_empty() {
-                    missing.push(format!("{name}: {}", show_alternatives(&alts)));
-                    continue;
-                }
-                choice = cands.first().cloned();
-            }
-            if let Some(c) = choice {
+                    Resolved::One(c) => c,
+                    Resolved::Open(first, rest) => {
+                        open.push_back(Open {
+                            by: name.clone(),
+                            field,
+                            relation: show_alternatives(&alts),
+                            first,
+                            rest,
+                        });
+                        continue;
+                    }
+                };
                 let why = Reason::Needed {
                     by: name.clone(),
                     field,
                     relation: show_alternatives(&alts),
                 };
-                let r = reasons.entry(c.clone()).or_default();
-                if !r.contains(&why) {
-                    r.push(why);
-                }
-                edges.push(c.clone());
-                todo.push_back(c);
+                need(&mut selected, &mut reasons, &mut todo, &name, c, why);
             }
         }
-        selected.insert(name, edges);
+        // One relation at a time: an alternative taken without the plan holding it may
+        // settle the next ones.
+        let Some(o) = open.pop_front() else {
+            break;
+        };
+        let (c, held) = settle(ctx, sides, replaced, prefer, &reasons, &open, &o);
+        if !held {
+            fallbacks.push(Fallback {
+                taken: c.clone(),
+                cands: o.cands().cloned().collect(),
+            });
+        }
+        let why = Reason::Needed {
+            by: o.by.clone(),
+            field: o.field,
+            relation: o.relation,
+        };
+        need(&mut selected, &mut reasons, &mut todo, &o.by, c, why);
     }
-    Ok((selected, reasons, missing))
+    Ok(Selected {
+        selection: selected,
+        reasons,
+        missing,
+        fallbacks,
+    })
 }
 
 /// Requested packages and the staged packages they need, in dependency order, with
@@ -216,22 +443,47 @@ pub fn plan<'a>(
             return Err(Error::new(format!("{name} is not staged")));
         }
     }
+    let installed = Installed::load(db)?;
+    let ctx = Ctx {
+        db,
+        staged,
+        answers: &answers,
+        installed: &installed,
+    };
+    let mut sides = Sides::new();
     // The installed version of a selected package does not count, since the plan
     // replaces it: select again, without the installed versions of the packages
     // selected so far, until no new package is selected.
+    //
+    // An open relation is settled before the ones queued after it, which may plan
+    // another of its alternatives: select again, preferring the alternatives the plan
+    // ended up holding anyway, until there is no new one. A preferred alternative stays
+    // preferred; when a relation lists several, the first one is taken.
     let mut replaced: BTreeSet<String> = requested.iter().cloned().collect();
+    let mut prefer: BTreeSet<String> = BTreeSet::new();
     let (selected, reasons) = loop {
-        let (selected, reasons, missing) = select(db, staged, &answers, requested, &replaced)?;
-        if selected.keys().all(|n| replaced.contains(n)) {
-            if !missing.is_empty() {
+        let s = select(&ctx, &mut sides, requested, &replaced, &prefer)?;
+        let mut preferred = false;
+        for f in &s.fallbacks {
+            for c in &f.cands {
+                if *c != f.taken && s.reasons.contains_key(c) {
+                    preferred |= prefer.insert(c.clone());
+                }
+            }
+        }
+        if preferred {
+            continue;
+        }
+        if s.selection.keys().all(|n| replaced.contains(n)) {
+            if !s.missing.is_empty() {
                 return Err(Error::new(format!(
                     "unsatisfied dependencies:\n  {}",
-                    missing.join("\n  ")
+                    s.missing.join("\n  ")
                 )));
             }
-            break (selected, reasons);
+            break (s.selection, s.reasons);
         }
-        replaced.extend(selected.into_keys());
+        replaced.extend(s.selection.into_keys());
     };
     let multiarch: BTreeSet<&String> = selected
         .keys()
@@ -262,7 +514,7 @@ pub fn plan<'a>(
     for p in &pkgs {
         p.check_relations()?;
     }
-    check_conflicts(&Installed::load(db)?, &pkgs)?;
+    check_conflicts(&installed, &pkgs)?;
     Ok(Plan {
         packages: pkgs,
         reasons,

@@ -3,6 +3,21 @@
 Each release has a `## vX.Y.Z - YYYY-MM-DD` section: the release workflow requires it and
 publishes it as the release notes. Changes waiting for a release go under `## Unreleased`.
 
+## Unreleased
+
+Changes:
+
+- `install`: for a dependency with several staged alternatives, none installed, the plan
+  takes one it holds anyway (requested, or needed by another planned package, including
+  through an alternative settled later) rather than the first one. Otherwise it passes
+  over the alternatives that would bring a conflict into the plan with the packages they
+  surely need, and prefers the one most other such dependencies also list. A product
+  depending on one database backend no longer also gets the first backend a shared
+  package lists.
+- `install`: the staged providers of a virtual name count as alternatives, where only
+  the first one did; an installed one is upgraded from the stage, like an installed
+  package of that name.
+
 ## v0.3.0 - 2026-12-01
 
 Changes:

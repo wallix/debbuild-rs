@@ -66,6 +66,144 @@ fn alternatives_and_order() {
 }
 
 #[test]
+fn alternative_the_plan_holds() {
+    let t = Base::new();
+    t.stage_pkg("db-a", "1", &[], &ctl(&[("Conflicts", "db-b")]));
+    t.stage_pkg("db-b", "1", &[], &ctl(&[("Conflicts", "db-a")]));
+    t.stage_pkg("db-c", "1", &[], &o());
+    t.stage_pkg("core", "1", &[], &ctl(&[("Depends", "db-a | db-b")]));
+    // the first one when nothing else names an alternative
+    assert_eq!(t.plan(&["core"]), ["db-a", "core"]);
+    // the one another planned package needs, in either order of the dependencies
+    t.stage_pkg("product", "1", &[], &ctl(&[("Depends", "db-b, core")]));
+    assert_eq!(t.plan(&["product"]), ["db-b", "core", "product"]);
+    t.stage_pkg("product2", "1", &[], &ctl(&[("Depends", "core, db-b")]));
+    assert_eq!(t.plan(&["product2"]), ["db-b", "core", "product2"]);
+    // the requested one
+    assert_eq!(t.plan(&["core", "db-b"]), ["db-b", "core"]);
+    // through Pre-Depends
+    t.stage_pkg("tool", "1", &[], &ctl(&[("Pre-Depends", "db-a | db-b")]));
+    t.stage_pkg("product3", "1", &[], &ctl(&[("Depends", "tool, db-b")]));
+    assert_eq!(t.plan(&["product3"]), ["db-b", "tool", "product3"]);
+    // the one an alternative taken later needs
+    t.stage_pkg("lib1", "1", &[], &ctl(&[("Depends", "db-b")]));
+    t.stage_pkg("lib2", "1", &[], &ctl(&[("Depends", "db-b")]));
+    t.stage_pkg("libs", "1", &[], &ctl(&[("Depends", "lib1 | lib2")]));
+    t.stage_pkg("product4", "1", &[], &ctl(&[("Depends", "core, libs")]));
+    assert_eq!(
+        t.plan(&["product4"]),
+        ["db-b", "core", "lib1", "libs", "product4"]
+    );
+    // the one an alternative taken earlier needs
+    t.stage_pkg("ext", "1", &[], &ctl(&[("Depends", "lib1 | lib2")]));
+    t.stage_pkg("product5", "1", &[], &ctl(&[("Depends", "ext, core")]));
+    assert_eq!(
+        t.plan(&["product5"]),
+        ["db-b", "core", "lib1", "ext", "product5"]
+    );
+    // the one another open relation lists too
+    t.stage_pkg("cache", "1", &[], &ctl(&[("Depends", "db-c | db-b")]));
+    t.stage_pkg("product6", "1", &[], &ctl(&[("Depends", "core, cache")]));
+    assert_eq!(t.plan(&["product6"]), ["db-b", "cache", "core", "product6"]);
+}
+
+#[test]
+fn alternative_without_conflict() {
+    let t = Base::new();
+    t.stage_pkg("db-a", "1", &[], &o());
+    t.stage_pkg("db-b", "1", &[], &o());
+    t.stage_pkg("core", "1", &[], &ctl(&[("Depends", "db-a | db-b")]));
+    // a planned package conflicting with the first one
+    t.stage_pkg("cfg", "1", &[], &ctl(&[("Conflicts", "db-a")]));
+    t.stage_pkg("product", "1", &[], &ctl(&[("Depends", "cfg, core")]));
+    assert_eq!(t.plan(&["product"]), ["cfg", "db-b", "core", "product"]);
+    // a package the first one surely needs conflicting with a planned one
+    t.stage_pkg("x", "1", &[], &o());
+    t.stage_pkg("db-a", "1", &[], &ctl(&[("Depends", "x")]));
+    t.stage_pkg("cfg", "1", &[], &ctl(&[("Conflicts", "x")]));
+    assert_eq!(t.plan(&["product"]), ["cfg", "db-b", "core", "product"]);
+    t.stage_pkg("db-a", "1", &[], &o());
+    // an alternative whose surely needed packages conflict with it is passed over
+    t.stage_pkg("r1", "1", &[], &ctl(&[("Depends", "a | b")]));
+    t.stage_pkg("r2", "1", &[], &ctl(&[("Depends", "c | d")]));
+    t.stage_pkg("a", "1", &[], &o());
+    t.stage_pkg("b", "1", &[], &ctl(&[("Depends", "z")]));
+    t.stage_pkg("c", "1", &[], &ctl(&[("Depends", "b"), ("Conflicts", "z")]));
+    t.stage_pkg("d", "1", &[], &o());
+    t.stage_pkg("z", "1", &[], &o());
+    t.stage_pkg("top", "1", &[], &ctl(&[("Depends", "r1, r2")]));
+    assert_eq!(t.plan(&["top"]), ["a", "d", "r1", "r2", "top"]);
+    // an installed package conflicting with the first one
+    t.set_installed("old", "1", &[("Conflicts", "db-a")]);
+    assert_eq!(t.plan(&["core"]), ["db-b", "core"]);
+    // the first one when every one conflicts
+    t.set_installed("old", "1", &[("Conflicts", "db-a, db-b")]);
+    assert!(
+        t.try_plan(&["core"])
+            .unwrap_err()
+            .message()
+            .contains("old conflicts db-a")
+    );
+}
+
+#[test]
+fn alternative_tie() {
+    let t = Base::new();
+    t.stage_pkg("db-a", "1", &[], &o());
+    t.stage_pkg("db-b", "1", &[], &o());
+    t.stage_pkg("db-c", "1", &[], &o());
+    // as many other open relations list each one: the first one
+    t.stage_pkg("core", "1", &[], &ctl(&[("Depends", "db-a | db-b")]));
+    t.stage_pkg("u", "1", &[], &ctl(&[("Depends", "db-a | db-c")]));
+    t.stage_pkg("v", "1", &[], &ctl(&[("Depends", "db-c | db-b")]));
+    t.stage_pkg("top", "1", &[], &ctl(&[("Depends", "core, u, v")]));
+    assert_eq!(t.plan(&["top"]), ["db-a", "core", "db-c", "u", "v", "top"]);
+}
+
+#[test]
+fn alternative_providers() {
+    let t = Base::new();
+    t.stage_pkg("p", "1", &[], &ctl(&[("Provides", "mta (= 1)")]));
+    t.stage_pkg("q", "1", &[], &ctl(&[("Provides", "mta (= 2)")]));
+    t.stage_pkg("mail", "1", &[], &ctl(&[("Depends", "mta")]));
+    assert_eq!(t.plan(&["mail"]), ["p", "mail"]);
+    t.stage_pkg("product", "1", &[], &ctl(&[("Depends", "mail, q")]));
+    assert_eq!(t.plan(&["product"]), ["q", "mail", "product"]);
+    // only the providers at a matching version
+    t.stage_pkg("mail2", "1", &[], &ctl(&[("Depends", "mta (>= 2)")]));
+    t.stage_pkg("product2", "1", &[], &ctl(&[("Depends", "mail2, p")]));
+    assert_eq!(t.plan(&["product2"]), ["q", "mail2", "p", "product2"]);
+    // a provider of a virtual alternative
+    t.stage_pkg("r", "1", &[], &o());
+    t.stage_pkg("mail3", "1", &[], &ctl(&[("Depends", "r | mta")]));
+    t.stage_pkg("product3", "1", &[], &ctl(&[("Depends", "mail3, q")]));
+    assert_eq!(t.plan(&["product3"]), ["q", "mail3", "product3"]);
+    // the package of that name first, then its providers
+    t.stage_pkg("p", "1", &[], &ctl(&[("Provides", "mta (= 1), mta2")]));
+    t.stage_pkg("mta2", "1", &[], &o());
+    t.stage_pkg("mail4", "1", &[], &ctl(&[("Depends", "mta2")]));
+    assert_eq!(t.plan(&["mail4"]), ["mta2", "mail4"]);
+    t.stage_pkg("product4", "1", &[], &ctl(&[("Depends", "mail4, p")]));
+    assert_eq!(t.plan(&["product4"]), ["p", "mail4", "product4"]);
+    // an installed provider is upgraded from the stage
+    t.set_installed("q", "0.9", &[("Provides", "mta (= 2)")]);
+    assert_eq!(t.plan(&["mail"]), ["q", "mail"]);
+}
+
+#[test]
+fn installed_alternative_over_the_plan() {
+    // A staged alternative already installed is upgraded from the stage, even when the
+    // plan holds another one.
+    let t = Base::new();
+    t.set_installed("db-a", "0.9", &[]);
+    t.stage_pkg("db-a", "1", &[], &o());
+    t.stage_pkg("db-b", "1", &[], &o());
+    t.stage_pkg("core", "1", &[], &ctl(&[("Depends", "db-a | db-b")]));
+    t.stage_pkg("product", "1", &[], &ctl(&[("Depends", "db-b, core")]));
+    assert_eq!(t.plan(&["product"]), ["db-a", "core", "db-b", "product"]);
+}
+
+#[test]
 fn conflicts_and_breaks() {
     let t = Base::new();
     t.set_installed("c", "1", &[]);
