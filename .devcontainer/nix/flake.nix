@@ -40,7 +40,7 @@
           }.${system};
           muslTarget = muslPkgs.stdenv.hostPlatform.config;
 
-          rustToolchain = pkgs.rust-bin.stable."1.99.0".minimal.override {
+          rustToolchain = pkgs.rust-bin.stable."1.100.1".minimal.override {
             extensions = [ "clippy" "rustfmt" ];
             targets = [ muslTarget ];
           };
