@@ -3,7 +3,7 @@
 Each release has a `## vX.Y.Z - YYYY-MM-DD` section: the release workflow requires it and
 publishes it as the release notes. Changes waiting for a release go under `## Unreleased`.
 
-## Unreleased
+## v0.3.0 - 2026-12-01
 
 Changes:
 
@@ -13,6 +13,8 @@ Changes:
 - `stage --tree-hook CMD`: runs `CMD <package> <tree>` on each package tree in the
   fakeroot session, before the tree is checked and archived, to set owners and modes
   from one place for every package.
+- Built with Rust 1.100.1 and updated dependencies. The crates no longer declare a
+  minimum Rust version: the supported toolchain is the one `rust-toolchain.toml` pins.
 
 ## v0.2.0 - 2026-10-20
 
