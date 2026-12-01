@@ -185,6 +185,106 @@ fn builddeb() {
     );
 }
 
+/// Whether fakeroot can give a file to any ID. It cannot in a user namespace mapping a
+/// single ID, where the chown it also attempts for real fails.
+fn fakeroot_chowns(tmp: &Path) -> bool {
+    let probe = tmp.join("probe");
+    fs::write(&probe, "").unwrap();
+    have("fakeroot")
+        && Command::new("fakeroot")
+            .args(["chown", "1001:1002"])
+            .arg(&probe)
+            .output()
+            .is_ok_and(|o| o.status.success())
+}
+
+/// The members of a data.tar as `mode owner/group name`, with names or IDs.
+fn owners_of(data: &Path, numeric: bool) -> Vec<String> {
+    let mut cmd = Command::new("tar");
+    cmd.arg("-tvf").arg(data);
+    if numeric {
+        cmd.arg("--numeric-owner");
+    }
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    String::from_utf8(o.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            format!("{} {} {}", f[0], f[1], f[5])
+        })
+        .collect()
+}
+
+/// A dbgsym tree for the package of [`fake_rules_dir`].
+fn fake_dbgsym(src: &Path) {
+    let dbgsym = src.join("debian/.debhelper/p/dbgsym-root");
+    write(
+        &dbgsym.join("DEBIAN/control"),
+        "Package: p-dbgsym\nVersion: 1\nArchitecture: all\n",
+        0o644,
+    );
+    write(
+        &dbgsym.join("usr/lib/debug/.build-id/ab/cd.debug"),
+        "d",
+        0o644,
+    );
+}
+
+/// The owner maps name the IDs the rules gave the files, in the package tree only.
+#[test]
+fn builddeb_owner_maps() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !fakeroot_chowns(tmp.path()) {
+        skip("fakeroot able to chown to any ID");
+        return;
+    }
+    let (src, bin) = fake_rules_dir(tmp.path(), "p");
+    fake_dbgsym(&src);
+    let out = tmp.path().join("out");
+    let owner_map = tmp.path().join("owner-map");
+    let group_map = tmp.path().join("group-map");
+    write(&owner_map, "+1001 app:1001\n+0 admin:0\n", 0o644);
+    write(&group_map, "+1002 team:1002\n+33 web:33\n", 0o644);
+    let o = Command::new("fakeroot")
+        .args(["sh", "-ec"])
+        .arg(
+            "chown 1001:1002 debian/p/usr/bin/b\n\
+             chown 4242:33 debian/p/usr/share/p\n\
+             exec dh_builddeb",
+        )
+        .current_dir(&src)
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("DEBBUILD_RS_STAGE_DIR", &out)
+        .env("DEBBUILD_RS_OWNER_MAP", &owner_map)
+        .env("DEBBUILD_RS_GROUP_MAP", &group_map)
+        .env("SOURCE_DATE_EPOCH", EPOCH.to_string())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let names = owners_of(&out.join("p/data.tar"), false);
+    let ids = owners_of(&out.join("p/data.tar"), true);
+    for (name, id) in [
+        ("-rwxr-xr-x app/team ./usr/bin/b", "1001/1002 ./usr/bin/b"),
+        // an owner outside the maps: the build host's name for the ID, or the ID
+        ("/web ./usr/share/p/", "4242/33 ./usr/share/p/"),
+        (
+            "-rw-r--r-- admin/root ./usr/share/p/a",
+            "0/0 ./usr/share/p/a",
+        ),
+    ] {
+        assert!(names.iter().any(|l| l.ends_with(name)), "{name}: {names:?}");
+        assert!(ids.iter().any(|l| l.ends_with(id)), "{id}: {ids:?}");
+    }
+    // the dbgsym package is root's, whatever the maps call root
+    let names = owners_of(&out.join("p-dbgsym/data.tar"), false);
+    assert!(names.iter().all(|l| l.contains(" root/root ")), "{names:?}");
+}
+
 /// `SOURCE_DATE_EPOCH` is the recorded epoch: unset or invalid, nothing is staged.
 #[test]
 fn builddeb_needs_epoch() {
@@ -601,6 +701,7 @@ fn opts(srcdir: &Path, outdir: &Path, entry: Option<Entry>, epoch: Option<i64>) 
         entry,
         epoch,
         check_build_deps: false,
+        sysusers: Vec::new(),
     }
 }
 
@@ -813,6 +914,120 @@ fn stage_package() {
     assert_eq!(
         fs::read_to_string(srcdir.join("debian/changelog")).unwrap(),
         own
+    );
+}
+
+/// The rules of [`stub_source`], running `script` before `dh_builddeb`.
+fn before_builddeb(srcdir: &Path, script: &str) {
+    let rules = srcdir.join("debian/rules");
+    let text = fs::read_to_string(&rules).unwrap();
+    assert!(text.contains("dh_builddeb ;;"));
+    fs::write(
+        &rules,
+        text.replace("dh_builddeb ;;", &format!("{script}\ndh_builddeb ;;")),
+    )
+    .unwrap();
+}
+
+/// --sysusers reaches the staging `dh_builddeb` as the maps of the fixed IDs; the maps
+/// of the caller's environment do not.
+#[test]
+fn stage_sysusers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (srcdir, path) = stub_source(tmp.path(), "xx", "1");
+    let outdir = tmp.path().join("out");
+    let seen = tmp.path().join("seen");
+    before_builddeb(
+        &srcdir,
+        &format!(
+            "cat \"$DEBBUILD_RS_OWNER_MAP\" \"$DEBBUILD_RS_GROUP_MAP\" >{}",
+            seen.display()
+        ),
+    );
+    write(
+        &tmp.path().join("a.conf"),
+        "u app 1001 - /opt/app\ng team 1002\nu dyn -\n",
+        0o644,
+    );
+    write(&tmp.path().join("b.conf"), "g team 1002\n", 0o644);
+    let run = |sysusers: &[&str]| {
+        let mut cmd = stage_cmd(&outdir, &srcdir, &path);
+        for file in sysusers {
+            cmd.args(["--sysusers", file]);
+        }
+        cmd.current_dir(tmp.path()).output().unwrap()
+    };
+    let o = run(&["a.conf", "b.conf"]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        "+1001 app:1001\n+1001 app:1001\n+1002 team:1002\n"
+    );
+    assert_eq!(names(&outdir.join("xx")), [".staged", "xx"]);
+
+    // conflicting declarations, an unreadable file: nothing runs
+    fs::remove_file(&seen).unwrap();
+    write(&tmp.path().join("b.conf"), "g other 1002\n", 0o644);
+    let o = run(&["a.conf", "b.conf"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(
+        String::from_utf8(o.stderr).unwrap(),
+        "debbuild-rs: b.conf:1: group ID 1002 of other is already the one of team\n"
+    );
+    let o = run(&["a.conf", "missing.conf"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert!(
+        stderr.starts_with("debbuild-rs: missing.conf: "),
+        "{stderr}"
+    );
+    assert!(!seen.exists());
+    assert!(!srcdir.join("debian/changelog").exists());
+
+    // without --sysusers: no maps, not even those of the environment
+    let (plain, path) = stub_source(tmp.path(), "plain/xx", "1");
+    let o = stage_cmd(&outdir, &plain, &path)
+        .env("DEBBUILD_RS_OWNER_MAP", "/nonexistent/owner-map")
+        .env("DEBBUILD_RS_GROUP_MAP", "/nonexistent/group-map")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+}
+
+/// From --sysusers to data.tar, under the real fakeroot: the file the rules give to a
+/// declared ID is recorded with the account's name.
+#[test]
+fn stage_sysusers_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    if !fakeroot_chowns(tmp.path()) {
+        skip("fakeroot able to chown to any ID");
+        return;
+    }
+    let (srcdir, path) = stub_source(tmp.path(), "xx", "1");
+    fs::remove_file(tmp.path().join("stubs/fakeroot")).unwrap();
+    before_builddeb(&srcdir, "chown 1001:1002 debian/xx/usr/share/x/f");
+    let conf = tmp.path().join("a.conf");
+    write(&conf, "u app 1001\ng team 1002\n", 0o644);
+    let outdir = tmp.path().join("out");
+    let o = stage_cmd(&outdir, &srcdir, &path)
+        .arg("--sysusers")
+        .arg(&conf)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let data = outdir.join("xx/xx/data.tar");
+    let names = owners_of(&data, false);
+    assert!(
+        names
+            .iter()
+            .any(|l| l.ends_with(" app/team ./usr/share/x/f")),
+        "{names:?}"
+    );
+    let ids = owners_of(&data, true);
+    assert!(
+        ids.iter()
+            .any(|l| l.ends_with(" 1001/1002 ./usr/share/x/f")),
+        "{ids:?}"
     );
 }
 

@@ -56,6 +56,10 @@ struct StageArgs {
     /// Check the build dependencies with dpkg-checkbuilddeps first
     #[arg(long)]
     check_build_deps: bool,
+    /// Record in data.tar the names of the accounts this sysusers.d file declares with
+    /// a fixed ID (repeatable)
+    #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
+    sysusers: Vec<PathBuf>,
     /// The source package directory (holding debian/)
     #[arg(value_name = "SRCDIR")]
     srcdir: PathBuf,
@@ -297,6 +301,7 @@ fn stage(args: StageArgs) -> ExitCode {
         entry,
         epoch: args.epoch,
         check_build_deps: args.check_build_deps,
+        sysusers: args.sysusers,
     };
     let res = debbuild_rs_build::stage::stage(&opts);
     debbuild_rs_build::die_of_caught_signal();

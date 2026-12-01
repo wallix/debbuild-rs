@@ -26,7 +26,10 @@
 //!
 //! This runs inside the fakeroot session of `debian/rules binary`, and data.tar is
 //! written by GNU tar, a child in the same session, so the ownership the rules set
-//! (`dh_fixperms`, explicit chown) is what tar records. Modification times newer than
+//! (`dh_fixperms`, explicit chown) is what tar records.
+//! `$DEBBUILD_RS_OWNER_MAP` and `$DEBBUILD_RS_GROUP_MAP`, when set, are tar's
+//! --owner-map and --group-map: the names recorded for the IDs they list. For the other
+//! IDs tar records the name the build host has, if any. Modification times newer than
 //! `SOURCE_DATE_EPOCH`, which must be set, are clamped to it, as dpkg-deb does. The
 //! -dbgsym package `dh_strip` prepares for a package is staged too, under its own name
 //! and owned by root, as `dh_builddeb` builds it with `--root-owner-group`. -P,
@@ -50,6 +53,17 @@ use crate::{Error, Result, run};
 
 /// The real `dh_builddeb`, by absolute path: PATH leads back to this binary.
 const DH_BUILDDEB: &str = "/usr/bin/dh_builddeb";
+
+/// Set by `debbuild-rs stage` for its `dh_builddeb`: the file of tar's --owner-map.
+pub const OWNER_MAP: &str = "DEBBUILD_RS_OWNER_MAP";
+/// Set by `debbuild-rs stage` for its `dh_builddeb`: the file of tar's --group-map.
+pub const GROUP_MAP: &str = "DEBBUILD_RS_GROUP_MAP";
+
+/// The value of `var`; empty counts as unset, which is how `stage` says "none" over a
+/// value it inherited.
+fn env_set(var: &str) -> Option<OsString> {
+    std::env::var_os(var).filter(|v| !v.is_empty())
+}
 
 fn err(msg: impl std::fmt::Display) -> Error {
     Error::msg(format!("dh_builddeb (debbuild-rs): {msg}"))
@@ -168,8 +182,8 @@ fn source_date_epoch() -> Result<u64> {
 }
 
 /// Stage package tree `tree` as `stagedir/name`: DEBIAN/, data.tar (mtimes clamped to
-/// `epoch`, owned by root with `root_owner`), data.tar.sha256, dpkg-deb.options and
-/// staged.info.
+/// `epoch`, owned by root with `root_owner`, otherwise with the names of the owner
+/// maps), data.tar.sha256, dpkg-deb.options and staged.info.
 fn stage_tree(
     tree: &Path,
     name: &OsStr,
@@ -189,11 +203,18 @@ fn stage_tree(
     let mut list = tempfile::NamedTempFile::new().map_err(err)?;
     list.write_all(&data_list(tree).map_err(|e| io_err(tree, &e))?)
         .map_err(|e| io_err(list.path(), &e))?;
-    let owner: &[&str] = if root_owner {
-        &["--owner=root:0", "--group=root:0"]
+    let mut owner: Vec<OsString> = Vec::new();
+    if root_owner {
+        owner.extend(["--owner=root:0".into(), "--group=root:0".into()]);
     } else {
-        &[]
-    };
+        for (opt, var) in [("--owner-map=", OWNER_MAP), ("--group-map=", GROUP_MAP)] {
+            if let Some(map) = env_set(var) {
+                let mut arg = OsString::from(opt);
+                arg.push(map);
+                owner.push(arg);
+            }
+        }
+    }
     run(
         Command::new("tar")
             .arg("-C")
@@ -202,7 +223,7 @@ fn stage_tree(
             .arg(list.path())
             .arg(format!("--mtime=@{epoch}"))
             .arg("--clamp-mtime")
-            .args(owner)
+            .args(&owner)
             .args(["--format=gnu", "-cf"])
             .arg(&data),
         "tar",

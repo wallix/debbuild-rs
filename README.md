@@ -56,6 +56,16 @@ and removes it afterwards. `SOURCE_DATE_EPOCH` is `--epoch`, else the environmen
 else the changelog date; each staged tree records it, and `pack` uses it.
 `debian/rules` runs in the caller's environment plus `dpkg-architecture`'s variables.
 
+### Ownership
+
+data.tar records the owner and group the rules give each file. `stage --sysusers FILE`
+(repeatable) takes sysusers.d files: the accounts they declare with a fixed ID (`u NAME
+UID`, `g NAME GID`) are recorded by name and ID. For any other ID, tar records the name
+the build host has for it, if any, as dpkg-deb does. dpkg and `install` give a file to
+the account of that name on the target, and to the recorded ID where no account has the
+name yet. The build host needs none of the declared accounts: under fakeroot, the rules
+chown by number.
+
 ### dh_strip_nondeterminism
 
 Under `stage`, debian/rules runs `debbuild-rs` as `dh_strip_nondeterminism`: the same

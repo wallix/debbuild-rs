@@ -33,7 +33,8 @@ use nix::fcntl::{Flock, FlockArg};
 use debbuild_rs_common::staged_lock;
 
 use crate::fsutil::{exchange_dir, logical_abs, remove_all};
-use crate::{Error, Result, rfc2822, run, signals};
+use crate::owners::Owners;
+use crate::{Error, Result, builddeb, rfc2822, run, signals};
 
 /// The help text of `debbuild-rs stage`.
 pub const ABOUT: &str = "Build a source package into staged package trees.
@@ -60,7 +61,14 @@ Other differences with dpkg-buildpackage: dpkg-checkbuilddeps runs only with
 --check-build-deps, and dpkg-source --before-build not at all. dh_strip_nondeterminism
 is debbuild-rs's native one, with the same output (`debbuild-rs strip-nondeterminism
 --help`). debian/rules runs in the caller's environment, plus dpkg-architecture's
-variables and SOURCE_DATE_EPOCH.";
+variables and SOURCE_DATE_EPOCH.
+
+Ownership. data.tar records the owner and group the rules give each file, by ID, and by
+name for the accounts of --sysusers: sysusers.d files, whose `u` and `g` lines with a
+numeric ID name that ID. For any other ID, tar records the name the build host has for
+it, if any. dpkg and `debbuild-rs install` give a file to the account of that name on
+the target, and to the recorded ID where no account has the name yet. The build host
+needs none of the --sysusers accounts: the rules chown by number.";
 
 /// The changelog entry to write for the run.
 pub struct Entry {
@@ -87,6 +95,9 @@ pub struct Options {
     pub epoch: Option<i64>,
     /// Check the build dependencies with dpkg-checkbuilddeps first.
     pub check_build_deps: bool,
+    /// sysusers.d files: data.tar records the names of the accounts they declare with
+    /// a fixed ID.
+    pub sysusers: Vec<PathBuf>,
 }
 
 /// The tools a run needs besides those the rules call, and their packages.
@@ -393,16 +404,33 @@ fn resolve(opts: &Options) -> Result<Source> {
 
 /// The environment debian/rules gets on top of the caller's: this binary as
 /// `dh_builddeb` and `dh_strip_nondeterminism` first in PATH (from `workdir/.bin`,
-/// which publishing skips), the staging directory, `SOURCE_DATE_EPOCH` and
-/// dpkg-architecture's variables.
+/// which publishing skips), the staging directory, `SOURCE_DATE_EPOCH`,
+/// dpkg-architecture's variables, and for `dh_builddeb` the tar maps of `owners`
+/// (written in `workdir/.bin` too). Without maps, their variables are set empty: the
+/// caller's are not for this run.
 fn rules_env(
     workdir: &Path,
     pkgdir: &Path,
     exe: &Path,
     epoch: i64,
+    owners: &Owners,
 ) -> Result<Vec<(OsString, OsString)>> {
     let bin = workdir.join(".bin");
     fs::create_dir(&bin).map_err(|e| io_err(&bin, &e))?;
+    let mut extra = Vec::new();
+    let (users, groups) = owners.tar_maps();
+    for (var, name, map) in [
+        (builddeb::OWNER_MAP, "owner-map", users),
+        (builddeb::GROUP_MAP, "group-map", groups),
+    ] {
+        let mut value = OsString::new();
+        if !owners.is_empty() {
+            let path = bin.join(name);
+            fs::write(&path, map).map_err(|e| io_err(&path, &e))?;
+            value = path.into_os_string();
+        }
+        extra.push((OsString::from(var), value));
+    }
     for helper in ["dh_builddeb", "dh_strip_nondeterminism"] {
         symlink(exe, bin.join(helper)).map_err(|e| io_err(&bin, &e))?;
     }
@@ -426,6 +454,7 @@ fn rules_env(
     ] {
         env.push((k.into(), v.to_os_string()));
     }
+    env.extend(extra);
     Ok(env)
 }
 
@@ -533,6 +562,7 @@ fn publish(src: &Source, workdir: &Path, outdir: &Path, lock: File) -> Result<Ve
 /// Any failed step: the message, or the exit status of the failed child process.
 pub fn stage(opts: &Options) -> Result<()> {
     preflight(opts)?;
+    let owners = Owners::from_sysusers(&opts.sysusers)?;
     let src = resolve(opts)?;
     let pkgdir = &src.pkgdir;
     let outdir = &opts.outdir;
@@ -590,7 +620,7 @@ pub fn stage(opts: &Options) -> Result<()> {
         fs::write(&changelog_path, changelog).map_err(|e| io_err(&changelog_path, &e))?;
     }
 
-    let env = rules_env(&workdir, pkgdir, &opts.exe, src.epoch)?;
+    let env = rules_env(&workdir, pkgdir, &opts.exe, src.epoch, &owners)?;
     cleanup.env.clone_from(&env);
     cleanup.started = true;
     let rules = |fakeroot: bool, target: &str| -> Result<()> {

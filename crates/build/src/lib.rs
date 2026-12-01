@@ -6,6 +6,7 @@
 
 pub mod builddeb;
 mod fsutil;
+pub mod owners;
 mod rfc2822;
 mod signals;
 pub mod stage;

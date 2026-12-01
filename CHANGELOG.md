@@ -3,6 +3,14 @@
 Each release has a `## vX.Y.Z - YYYY-MM-DD` section: the release workflow requires it and
 publishes it as the release notes. Changes waiting for a release go under `## Unreleased`.
 
+## Unreleased
+
+Changes:
+
+- `stage --sysusers FILE`: data.tar records by name the accounts a sysusers.d file
+  declares with a fixed ID, so a file the rules give to such an ID goes to the account of
+  that name on the target, and to the declared ID where the account does not exist yet.
+
 ## v0.2.0 - 2026-10-20
 
 Breaking:
