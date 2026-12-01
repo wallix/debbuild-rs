@@ -10,6 +10,9 @@ Changes:
 - `stage --sysusers FILE`: data.tar records by name the accounts a sysusers.d file
   declares with a fixed ID, so a file the rules give to such an ID goes to the account of
   that name on the target, and to the declared ID where the account does not exist yet.
+- `stage --tree-hook CMD`: runs `CMD <package> <tree>` on each package tree in the
+  fakeroot session, before the tree is checked and archived, to set owners and modes
+  from one place for every package.
 
 ## v0.2.0 - 2026-10-20
 

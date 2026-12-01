@@ -66,6 +66,13 @@ the account of that name on the target, and to the recorded ID where no account 
 name yet. The build host needs none of the declared accounts: under fakeroot, the rules
 chown by number.
 
+`stage --tree-hook CMD` runs `CMD <package> <tree>` for each binary package, in the
+source directory and in the fakeroot session, once the tree is complete and before it is
+checked and archived. The owners and modes it sets are the ones recorded, which lets one
+program apply a product's ownership rules to every package. A -dbgsym tree is not passed
+to it. CMD with a `/` is a path, relative to the current directory; without one it is
+looked up in PATH. It must be an executable file when the run starts.
+
 ### dh_strip_nondeterminism
 
 Under `stage`, debian/rules runs `debbuild-rs` as `dh_strip_nondeterminism`: the same

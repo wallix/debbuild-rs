@@ -26,8 +26,9 @@
 //!
 //! This runs inside the fakeroot session of `debian/rules binary`, and data.tar is
 //! written by GNU tar, a child in the same session, so the ownership the rules set
-//! (`dh_fixperms`, explicit chown) is what tar records.
-//! `$DEBBUILD_RS_OWNER_MAP` and `$DEBBUILD_RS_GROUP_MAP`, when set, are tar's
+//! (`dh_fixperms`, explicit chown) is what tar records. `$DEBBUILD_RS_TREE_HOOK`, when
+//! set, first runs in that session as `<hook> <package> <tree>`, and may set owners and
+//! modes too. `$DEBBUILD_RS_OWNER_MAP` and `$DEBBUILD_RS_GROUP_MAP`, when set, are tar's
 //! --owner-map and --group-map: the names recorded for the IDs they list. For the other
 //! IDs tar records the name the build host has, if any. Modification times newer than
 //! `SOURCE_DATE_EPOCH`, which must be set, are clamped to it, as dpkg-deb does. The
@@ -58,6 +59,9 @@ const DH_BUILDDEB: &str = "/usr/bin/dh_builddeb";
 pub const OWNER_MAP: &str = "DEBBUILD_RS_OWNER_MAP";
 /// Set by `debbuild-rs stage` for its `dh_builddeb`: the file of tar's --group-map.
 pub const GROUP_MAP: &str = "DEBBUILD_RS_GROUP_MAP";
+/// Set by `debbuild-rs stage` for its `dh_builddeb`: the program to run on each package
+/// tree.
+pub const TREE_HOOK: &str = "DEBBUILD_RS_TREE_HOOK";
 
 /// The value of `var`; empty counts as unset, which is how `stage` says "none" over a
 /// value it inherited.
@@ -297,6 +301,13 @@ pub fn builddeb(args: &[OsString]) -> Result<()> {
                 "{}/DEBIAN/control missing, dh_gencontrol did not run",
                 tree.display()
             )));
+        }
+        if let Some(hook) = env_set(TREE_HOOK) {
+            let what = format!(
+                "dh_builddeb (debbuild-rs): tree hook {}",
+                Path::new(&hook).display()
+            );
+            run(Command::new(&hook).arg(pkg).arg(&tree), &what)?;
         }
         check_tree(&tree)?;
         stage_tree(&tree, pkg, &stagedir, epoch, &dpkg_deb_opts, false)?;

@@ -60,6 +60,10 @@ struct StageArgs {
     /// a fixed ID (repeatable)
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     sysusers: Vec<PathBuf>,
+    /// Run `CMD <package> <tree>` on each package tree before it is archived, in the
+    /// fakeroot session of the rules
+    #[arg(long, value_name = "CMD")]
+    tree_hook: Option<PathBuf>,
     /// The source package directory (holding debian/)
     #[arg(value_name = "SRCDIR")]
     srcdir: PathBuf,
@@ -302,6 +306,7 @@ fn stage(args: StageArgs) -> ExitCode {
         epoch: args.epoch,
         check_build_deps: args.check_build_deps,
         sysusers: args.sysusers,
+        tree_hook: args.tree_hook,
     };
     let res = debbuild_rs_build::stage::stage(&opts);
     debbuild_rs_build::die_of_caught_signal();

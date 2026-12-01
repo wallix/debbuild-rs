@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use nix::unistd::{AccessFlags, access};
 
 use debbuild_rs_common::staged_lock;
 
@@ -68,7 +69,14 @@ name for the accounts of --sysusers: sysusers.d files, whose `u` and `g` lines w
 numeric ID name that ID. For any other ID, tar records the name the build host has for
 it, if any. dpkg and `debbuild-rs install` give a file to the account of that name on
 the target, and to the recorded ID where no account has the name yet. The build host
-needs none of the --sysusers accounts: the rules chown by number.";
+needs none of the --sysusers accounts: the rules, or --tree-hook, chown by number.
+
+--tree-hook CMD runs `CMD <package> <tree>` for each binary package, in the source
+directory and in the fakeroot session of `debian/rules binary`, once the tree is
+complete and before it is checked and archived: the owners and modes it sets are the
+ones recorded. A -dbgsym tree is not passed to it. CMD with a `/` is a path, relative to
+the current directory; without one it is looked up in PATH. It must be an executable
+file when the run starts.";
 
 /// The changelog entry to write for the run.
 pub struct Entry {
@@ -98,6 +106,8 @@ pub struct Options {
     /// sysusers.d files: data.tar records the names of the accounts they declare with
     /// a fixed ID.
     pub sysusers: Vec<PathBuf>,
+    /// A program run on each package tree before it is archived (see [`ABOUT`]).
+    pub tree_hook: Option<PathBuf>,
 }
 
 /// The tools a run needs besides those the rules call, and their packages.
@@ -108,13 +118,46 @@ const TOOLS: [(&str, &str); 4] = [
     ("tar", "tar"),
 ];
 
-fn in_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| {
-        std::env::split_paths(&p).any(|d| {
-            fs::metadata(d.join(name))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    })
+fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// The first executable `name` in PATH.
+fn find_in_path(name: &OsStr) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| executable(p))
+}
+
+/// --tree-hook's program by absolute path: the rules run it from the package directory,
+/// with their own PATH. A name without `/` is looked up in the caller's PATH.
+fn resolve_hook(hook: &Path) -> Result<PathBuf> {
+    let name = hook.as_os_str();
+    if name.is_empty() {
+        return Err(err("--tree-hook: no program given"));
+    }
+    let path = if name.as_bytes().contains(&b'/') {
+        std::path::absolute(hook).map_err(|e| io_err(hook, &e))?
+    } else {
+        find_in_path(name)
+            .and_then(|p| std::path::absolute(p).ok())
+            .ok_or_else(|| {
+                err(format_args!(
+                    "--tree-hook: {} is not an executable of PATH",
+                    hook.display()
+                ))
+            })?
+    };
+    // The mode alone would pass a program of another user, or one on a noexec mount.
+    if executable(&path) && access(&path, AccessFlags::X_OK).is_ok() {
+        Ok(path)
+    } else {
+        Err(err(format_args!(
+            "--tree-hook: {} is not an executable file",
+            path.display()
+        )))
+    }
 }
 
 /// Fail before touching the source tree when a tool is missing or, with
@@ -122,7 +165,7 @@ fn in_path(name: &str) -> bool {
 fn preflight(opts: &Options) -> Result<()> {
     let missing: Vec<String> = TOOLS
         .iter()
-        .filter(|(t, _)| !in_path(t))
+        .filter(|(t, _)| find_in_path(OsStr::new(t)).is_none())
         .map(|(t, p)| format!("{t} (package {p})"))
         .collect();
     if !missing.is_empty() {
@@ -406,14 +449,15 @@ fn resolve(opts: &Options) -> Result<Source> {
 /// `dh_builddeb` and `dh_strip_nondeterminism` first in PATH (from `workdir/.bin`,
 /// which publishing skips), the staging directory, `SOURCE_DATE_EPOCH`,
 /// dpkg-architecture's variables, and for `dh_builddeb` the tar maps of `owners`
-/// (written in `workdir/.bin` too). Without maps, their variables are set empty: the
-/// caller's are not for this run.
+/// (written in `workdir/.bin` too) and the tree hook `hook`. Without maps or hook, their
+/// variables are set empty: the caller's are not for this run.
 fn rules_env(
     workdir: &Path,
     pkgdir: &Path,
     exe: &Path,
     epoch: i64,
     owners: &Owners,
+    hook: Option<&Path>,
 ) -> Result<Vec<(OsString, OsString)>> {
     let bin = workdir.join(".bin");
     fs::create_dir(&bin).map_err(|e| io_err(&bin, &e))?;
@@ -431,6 +475,10 @@ fn rules_env(
         }
         extra.push((OsString::from(var), value));
     }
+    extra.push((
+        builddeb::TREE_HOOK.into(),
+        hook.map_or_default(|h| h.as_os_str().to_os_string()),
+    ));
     for helper in ["dh_builddeb", "dh_strip_nondeterminism"] {
         symlink(exe, bin.join(helper)).map_err(|e| io_err(&bin, &e))?;
     }
@@ -563,6 +611,7 @@ fn publish(src: &Source, workdir: &Path, outdir: &Path, lock: File) -> Result<Ve
 pub fn stage(opts: &Options) -> Result<()> {
     preflight(opts)?;
     let owners = Owners::from_sysusers(&opts.sysusers)?;
+    let hook = opts.tree_hook.as_deref().map(resolve_hook).transpose()?;
     let src = resolve(opts)?;
     let pkgdir = &src.pkgdir;
     let outdir = &opts.outdir;
@@ -620,7 +669,14 @@ pub fn stage(opts: &Options) -> Result<()> {
         fs::write(&changelog_path, changelog).map_err(|e| io_err(&changelog_path, &e))?;
     }
 
-    let env = rules_env(&workdir, pkgdir, &opts.exe, src.epoch, &owners)?;
+    let env = rules_env(
+        &workdir,
+        pkgdir,
+        &opts.exe,
+        src.epoch,
+        &owners,
+        hook.as_deref(),
+    )?;
     cleanup.env.clone_from(&env);
     cleanup.started = true;
     let rules = |fakeroot: bool, target: &str| -> Result<()> {

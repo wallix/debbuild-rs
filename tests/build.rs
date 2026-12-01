@@ -285,6 +285,81 @@ fn builddeb_owner_maps() {
     assert!(names.iter().all(|l| l.contains(" root/root ")), "{names:?}");
 }
 
+/// The tree hook runs on the package tree, not on the dbgsym one, before the tree is
+/// archived; its failure is the run's.
+#[test]
+fn builddeb_tree_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, bin) = fake_rules_dir(tmp.path(), "p");
+    fake_dbgsym(&src);
+    let hook = tmp.path().join("hook");
+    let run = |out: &Path, hook: &Path| {
+        Command::new(bin.join("dh_builddeb"))
+            .current_dir(&src)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("DEBBUILD_RS_STAGE_DIR", out)
+            .env("DEBBUILD_RS_TREE_HOOK", hook)
+            .env("SOURCE_DATE_EPOCH", EPOCH.to_string())
+            .output()
+            .unwrap()
+    };
+    write(
+        &hook,
+        r#"#!/bin/sh
+set -e
+echo "$1 $2" >>"$0.args"
+chmod 0750 "$2/usr/bin/b"
+"#,
+        0o755,
+    );
+    let out = tmp.path().join("out");
+    let o = run(&out, &hook);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("hook.args")).unwrap(),
+        "p debian/p\n"
+    );
+    let names = owners_of(&out.join("p/data.tar"), false);
+    assert!(
+        names
+            .iter()
+            .any(|l| l.starts_with("-rwxr-x--- ") && l.ends_with(" ./usr/bin/b")),
+        "{names:?}"
+    );
+    assert!(out.join("p-dbgsym/data.tar").exists());
+
+    // a failing hook: nothing staged, its status
+    write(&hook, "#!/bin/sh\nexit 3\n", 0o755);
+    let out = tmp.path().join("out2");
+    let o = run(&out, &hook);
+    assert_eq!(o.status.code(), Some(3), "{o:?}");
+    assert!(!out.join("p").exists());
+
+    // a hook that cannot run
+    let missing = tmp.path().join("missing");
+    let out = tmp.path().join("out3");
+    let o = run(&out, &missing);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "dh_builddeb (debbuild-rs): tree hook {}: ",
+            missing.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!out.join("p").exists());
+
+    // empty: no hook
+    let out = tmp.path().join("out4");
+    let o = run(&out, Path::new(""));
+    assert!(o.status.success(), "{o:?}");
+    assert!(out.join("p/data.tar").exists());
+}
+
 /// `SOURCE_DATE_EPOCH` is the recorded epoch: unset or invalid, nothing is staged.
 #[test]
 fn builddeb_needs_epoch() {
@@ -702,6 +777,7 @@ fn opts(srcdir: &Path, outdir: &Path, entry: Option<Entry>, epoch: Option<i64>) 
         epoch,
         check_build_deps: false,
         sysusers: Vec::new(),
+        tree_hook: None,
     }
 }
 
@@ -930,7 +1006,7 @@ fn before_builddeb(srcdir: &Path, script: &str) {
 }
 
 /// --sysusers reaches the staging `dh_builddeb` as the maps of the fixed IDs; the maps
-/// of the caller's environment do not.
+/// and the hook of the caller's environment do not.
 #[test]
 fn stage_sysusers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -955,7 +1031,10 @@ fn stage_sysusers() {
         for file in sysusers {
             cmd.args(["--sysusers", file]);
         }
-        cmd.current_dir(tmp.path()).output().unwrap()
+        cmd.current_dir(tmp.path())
+            .env("DEBBUILD_RS_TREE_HOOK", "/nonexistent/hook")
+            .output()
+            .unwrap()
     };
     let o = run(&["a.conf", "b.conf"]);
     assert!(o.status.success(), "{o:?}");
@@ -1029,6 +1108,82 @@ fn stage_sysusers_names() {
             .any(|l| l.ends_with(" 1001/1002 ./usr/share/x/f")),
         "{ids:?}"
     );
+}
+
+/// --tree-hook reaches the staging `dh_builddeb` by absolute path, from a path or from
+/// PATH, and runs in the source directory. One that cannot run stops the run first.
+#[test]
+fn stage_tree_hook() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (srcdir, path) = stub_source(tmp.path(), "xx", "1");
+    let outdir = tmp.path().join("out");
+    let seen = tmp.path().join("seen");
+    let hook = tmp.path().join("hooks/hook");
+    write(
+        &hook,
+        &format!("#!/bin/sh\necho \"$0 $PWD $1 $2\" >{}\n", seen.display()),
+        0o755,
+    );
+    write(&tmp.path().join("hooks/data"), "", 0o644);
+    let run = |hook: &str, path: &str| {
+        stage_cmd(&outdir, &srcdir, path)
+            .current_dir(tmp.path())
+            .args(["--tree-hook", hook])
+            // not this run's: tar would fail on them
+            .env("DEBBUILD_RS_OWNER_MAP", "/nonexistent/owner-map")
+            .env("DEBBUILD_RS_GROUP_MAP", "/nonexistent/group-map")
+            .output()
+            .unwrap()
+    };
+    let hooks_path = format!("{}:{path}", tmp.path().join("hooks").display());
+    for (arg, path) in [("hooks/hook", &path), ("hook", &hooks_path)] {
+        let o = run(arg, path);
+        assert!(o.status.success(), "{arg}: {o:?}");
+        assert_eq!(
+            fs::read_to_string(&seen).unwrap(),
+            format!("{} {} xx debian/xx\n", hook.display(), srcdir.display()),
+            "{arg}"
+        );
+        fs::remove_file(&seen).unwrap();
+    }
+    assert_eq!(names(&outdir.join("xx")), [".staged", "xx"]);
+
+    for (arg, msg) in [
+        (
+            "hooks/missing",
+            format!(
+                "{} is not an executable file",
+                tmp.path().join("hooks/missing").display()
+            ),
+        ),
+        (
+            "hooks/data",
+            format!(
+                "{} is not an executable file",
+                tmp.path().join("hooks/data").display()
+            ),
+        ),
+        (
+            "hooks/",
+            format!(
+                "{} is not an executable file",
+                tmp.path().join("hooks/").display()
+            ),
+        ),
+        // in the current directory, not in PATH
+        ("hooks", "hooks is not an executable of PATH".to_owned()),
+        ("data", "data is not an executable of PATH".to_owned()),
+    ] {
+        let o = run(arg, &hooks_path);
+        assert_eq!(o.status.code(), Some(1), "{arg}: {o:?}");
+        assert_eq!(
+            String::from_utf8(o.stderr).unwrap(),
+            format!("debbuild-rs: --tree-hook: {msg}\n"),
+            "{arg}"
+        );
+    }
+    assert!(!seen.exists());
+    assert!(!srcdir.join("debian/changelog").exists());
 }
 
 /// A signal during the build: the build gets it, `debian/rules clean` then runs to
