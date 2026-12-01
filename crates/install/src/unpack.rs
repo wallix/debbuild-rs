@@ -104,8 +104,7 @@ fn member_of<R: Read>(entry: &tar::Entry<'_, R>) -> Result<(Vec<u8>, Member)> {
         mtime: i64::try_from(num(header.mtime())?).unwrap_or(i64::MAX),
         linkname: entry
             .link_name_bytes()
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_default(),
+            .map_or_default(std::borrow::Cow::into_owned),
     };
     Ok((name, member))
 }

@@ -221,8 +221,8 @@ than skip. The end-to-end gate builds a C package with dpkg-buildpackage and wit
 `stage` + `pack` and requires identical .deb files, checks `install` against `dpkg -i`,
 and has each upgrade and remove what the other installed.
 
-A plain `cargo build` / `cargo test` works too, given a C compiler; Rust 1.88 is the
-minimum.
+A plain `cargo build` / `cargo test` works too, given a C compiler, with the toolchain
+`rust-toolchain.toml` pins.
 
 ## Releases
 

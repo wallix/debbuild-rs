@@ -24,10 +24,7 @@ fn visit(
     if !seen.insert(n.to_owned()) {
         return;
     }
-    let mut deps: Vec<&String> = selected
-        .get(n)
-        .map(|d| d.iter().collect())
-        .unwrap_or_default();
+    let mut deps: Vec<&String> = selected.get(n).map_or_default(|d| d.iter().collect());
     deps.sort();
     for d in deps {
         visit(d, selected, seen, order);
@@ -43,11 +40,7 @@ type Answers<'a> = HashMap<&'a str, Vec<(&'a str, Option<&'a str>)>>;
 /// satisfies it, otherwise the first one providing it with a matching version.
 fn staged_candidate(answers: &Answers<'_>, rel: &Relation) -> Result<Option<String>> {
     let mut found = None;
-    for (name, version) in answers
-        .get(rel.name.as_str())
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for (name, version) in answers.get(rel.name.as_str()).map_or_default(Vec::as_slice) {
         if rel.matches(*version)? {
             if *name == rel.name {
                 return Ok(Some((*name).to_owned()));
@@ -320,11 +313,7 @@ pub fn check_conflicts(db: &Database, pkgs: &[&Package]) -> Result<()> {
         for kind in ["Conflicts", "Breaks"] {
             for alts in relations(name, s, kind)? {
                 for rel in alts {
-                    for (other, version) in answers
-                        .get(&rel.name)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                    {
+                    for (other, version) in answers.get(&rel.name).map_or_default(Vec::as_slice) {
                         // dpkg lets a package conflict with itself or with what it provides.
                         if other == name
                             || (!planned.contains_key(name.as_str())

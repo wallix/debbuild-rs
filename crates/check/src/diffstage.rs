@@ -420,7 +420,7 @@ fn member_differences(path: &[u8], a: &Member, b: &Member, level: Level) -> Vec<
         what.push(format!("size {} != {}", a.size, b.size));
     }
     if a.link != b.link {
-        let l = |l: &Option<Vec<u8>>| l.as_deref().map(lossy).unwrap_or_default().into_owned();
+        let l = |l: &Option<Vec<u8>>| l.as_deref().map_or_default(lossy).into_owned();
         what.push(format!("link target {:?} != {:?}", l(&a.link), l(&b.link)));
     }
     if a.digest != b.digest {

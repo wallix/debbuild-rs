@@ -64,11 +64,7 @@ pub fn classify(
     // bytes) of the files whose name or content asks for one
     let mut candidates = Vec::new();
     for t in targets {
-        let name = t
-            .path
-            .file_name()
-            .map(OsStrExt::as_bytes)
-            .unwrap_or_default();
+        let name = t.path.file_name().map_or_default(OsStrExt::as_bytes);
         if pyc && is_pyc_name(name) {
             candidates.push((t, Kind::Pyc, None, Vec::new()));
             continue;

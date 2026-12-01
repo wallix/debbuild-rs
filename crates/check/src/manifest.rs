@@ -128,9 +128,7 @@ pub fn ck_line(merged: &Path, path: &str) -> String {
         return format!("{path} absent");
     };
     if l.file_type().is_symlink() {
-        let target = fs::read_link(&p)
-            .map(|t| t.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let target = fs::read_link(&p).map_or_default(|t| t.to_string_lossy().into_owned());
         return format!("{path} link {} {target}", name_of(l.uid(), l.gid()));
     }
     let m = fs::metadata(&p).unwrap_or(l);
@@ -159,9 +157,7 @@ pub fn strict_line(merged: &Path, path: &str, mtime: bool) -> String {
     let ids = format!("{}:{}", m.uid(), m.gid());
     let mode = format!("{:o}", m.mode() & 0o7777);
     if m.file_type().is_symlink() {
-        let target = fs::read_link(&p)
-            .map(|t| t.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let target = fs::read_link(&p).map_or_default(|t| t.to_string_lossy().into_owned());
         format!("{path} link {ids} {target}")
     } else if m.is_dir() {
         format!("{path} dir {mode} {ids}")

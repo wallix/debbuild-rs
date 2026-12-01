@@ -58,16 +58,3 @@ jobs:
 
       - name: ${{ matrix.name }}
         run: ${{ matrix.cmd }}
-
-  # The oldest Rust the crates support (rust-version), outside the pinned image.
-  msrv:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: Build with the MSRV
-        run: |
-          set -euo pipefail
-          msrv=$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^rust-version = "(.*)"$/\1/p' Cargo.toml)
-          rustup toolchain install "$msrv" --profile minimal
-          cargo "+$msrv" build --locked --workspace

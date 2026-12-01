@@ -4,8 +4,6 @@
 # twice to require identical bytes, and the end-to-end gate on it.
 #
 #   ./ci.sh [--docker]
-#
-# The MSRV build of quality.yml is left out: it needs that toolchain on the host.
 set -euo pipefail
 cd "$(dirname "$0")"
 

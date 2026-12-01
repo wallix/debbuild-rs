@@ -391,8 +391,7 @@ impl<'e, 'p> Installer<'e, 'p> {
         let current: Vec<String> = self
             .owners()?
             .get(rel)
-            .map(|o| o.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|o| o.iter().cloned().collect());
         let shown = String::from_utf8_lossy(rel);
         for owner in current {
             let name = owner.split(':').next().unwrap_or_default();
