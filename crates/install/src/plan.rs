@@ -262,11 +262,110 @@ pub fn plan<'a>(
     for p in &pkgs {
         p.check_relations()?;
     }
-    check_conflicts(db, &pkgs)?;
+    check_conflicts(&Installed::load(db)?, &pkgs)?;
     Ok(Plan {
         packages: pkgs,
         reasons,
     })
+}
+
+/// A planned or installed package, as the Conflicts and Breaks checks see it.
+struct Side {
+    name: String,
+    version: Option<String>,
+    /// Its Provides: (name, version; None if unversioned).
+    provides: Vec<(String, Option<String>)>,
+    /// Its Conflicts and Breaks: (field, relation).
+    against: Vec<(&'static str, Relation)>,
+}
+
+impl Side {
+    fn new(
+        name: &str,
+        version: Option<&str>,
+        relations: impl Fn(&str) -> Result<Vec<Vec<Relation>>>,
+    ) -> Result<Side> {
+        let provides = relations("Provides")?
+            .into_iter()
+            .filter_map(|alts| alts.into_iter().next())
+            .map(|r| (r.name, r.version))
+            .collect();
+        let mut against = Vec::new();
+        for kind in ["Conflicts", "Breaks"] {
+            for alts in relations(kind)? {
+                for rel in alts {
+                    against.push((kind, rel));
+                }
+            }
+        }
+        Ok(Side {
+            name: name.to_owned(),
+            version: version.map(str::to_owned),
+            provides,
+            against,
+        })
+    }
+
+    /// A planned package, with the fields of its control file.
+    fn planned(p: &Package) -> Result<Side> {
+        Side::new(
+            &p.name,
+            p.control.get("Version").map(String::as_str),
+            |field| p.relations(field),
+        )
+    }
+}
+
+/// The packages on disk, as the conflict checks see them, with the fields of the
+/// status file.
+struct Installed {
+    sides: Vec<Side>,
+    /// Name -> the packages answering to it: (index in `sides`, the version it answers
+    /// with; None for an unversioned Provides).
+    answers: HashMap<String, Vec<(usize, Option<String>)>>,
+    /// Name -> the packages whose Conflicts or Breaks name it, as indexes in `sides`.
+    against: HashMap<String, BTreeSet<usize>>,
+}
+
+impl Installed {
+    fn load(db: &Database) -> Result<Installed> {
+        let mut on_disk: IndexMap<String, &Stanza> = IndexMap::new();
+        for s in db.status.values() {
+            if !is_absent_state(state_of(Some(s))) {
+                on_disk.insert(s.get("Package").cloned().unwrap_or_default(), s);
+            }
+        }
+        let sides: Vec<Side> = on_disk
+            .iter()
+            .map(|(name, s)| {
+                Side::new(name, s.get("Version").map(String::as_str), |field| {
+                    status_relations(s, field)
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut answers: HashMap<String, Vec<(usize, Option<String>)>> = HashMap::new();
+        let mut against: HashMap<String, BTreeSet<usize>> = HashMap::new();
+        for (i, s) in sides.iter().enumerate() {
+            answers
+                .entry(s.name.clone())
+                .or_default()
+                .push((i, s.version.clone()));
+            for (name, version) in &s.provides {
+                answers
+                    .entry(name.clone())
+                    .or_default()
+                    .push((i, version.clone()));
+            }
+            for (_, rel) in &s.against {
+                against.entry(rel.name.clone()).or_default().insert(i);
+            }
+        }
+        Ok(Installed {
+            sides,
+            answers,
+            against,
+        })
+    }
 }
 
 /// Fail on Conflicts or Breaks between the planned packages and the ones on disk after
@@ -274,73 +373,12 @@ pub fn plan<'a>(
 ///
 /// # Errors
 /// The conflicts found, or an invalid field.
-pub fn check_conflicts(db: &Database, pkgs: &[&Package]) -> Result<()> {
-    let planned: IndexMap<&str, &Package> = pkgs.iter().map(|p| (p.name.as_str(), *p)).collect();
-    let mut after: IndexMap<String, &Stanza> = IndexMap::new();
-    for s in db.status.values() {
-        if !is_absent_state(state_of(Some(s))) {
-            after.insert(s.get("Package").cloned().unwrap_or_default(), s);
-        }
-    }
-    for (n, p) in &planned {
-        after.insert((*n).to_owned(), &p.control);
-    }
-    // A planned package's fields as its control file has them, the others as the status
-    // file has them.
-    let relations = |name: &str, s: &Stanza, field: &str| match planned.get(name) {
-        Some(p) => p.relations(field),
-        None => status_relations(s, field),
-    };
-    // The packages answering to a name, with the version they answer with (None for an
-    // unversioned Provides).
-    let mut answers: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-    for (name, s) in &after {
-        answers
-            .entry(name.clone())
-            .or_default()
-            .push((name.clone(), s.get("Version").cloned()));
-        for alts in relations(name, s, "Provides")? {
-            if let Some(a) = alts.into_iter().next() {
-                answers
-                    .entry(a.name)
-                    .or_default()
-                    .push((name.clone(), a.version));
-            }
-        }
-    }
-    let mut hits: BTreeSet<String> = BTreeSet::new();
-    for (name, s) in &after {
-        for kind in ["Conflicts", "Breaks"] {
-            for alts in relations(name, s, kind)? {
-                for rel in alts {
-                    for (other, version) in answers.get(&rel.name).map_or_default(Vec::as_slice) {
-                        // dpkg lets a package conflict with itself or with what it provides.
-                        if other == name
-                            || (!planned.contains_key(name.as_str())
-                                && !planned.contains_key(other.as_str()))
-                        {
-                            continue;
-                        }
-                        if rel.matches(version.as_deref())? {
-                            let cond = match (&rel.op, &rel.version) {
-                                (Some(op), Some(v)) => format!(" ({} {v})", op.as_str()),
-                                _ => String::new(),
-                            };
-                            let other_version = after
-                                .get(other)
-                                .and_then(|s| s.get("Version"))
-                                .map_or("None", String::as_str);
-                            hits.insert(format!(
-                                "{name} {} {}{cond}: {other} {other_version}",
-                                kind.to_lowercase(),
-                                rel.name
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
+fn check_conflicts(installed: &Installed, pkgs: &[&Package]) -> Result<()> {
+    let planned: Vec<Side> = pkgs
+        .iter()
+        .map(|p| Side::planned(p))
+        .collect::<Result<_>>()?;
+    let hits = conflict_hits(installed, &planned.iter().collect::<Vec<_>>())?;
     if hits.is_empty() {
         Ok(())
     } else {
@@ -350,4 +388,87 @@ pub fn check_conflicts(db: &Database, pkgs: &[&Package]) -> Result<()> {
             hits.join("\n  ")
         )))
     }
+}
+
+/// The line reporting that `a`, by its relation `rel` of the field `kind`, conflicts
+/// with or breaks `b`.
+fn hit(a: &Side, kind: &str, rel: &Relation, b: &Side) -> String {
+    let cond = match (&rel.op, &rel.version) {
+        (Some(op), Some(v)) => format!(" ({} {v})", op.as_str()),
+        _ => String::new(),
+    };
+    format!(
+        "{} {} {}{cond}: {} {}",
+        a.name,
+        kind.to_lowercase(),
+        rel.name,
+        b.name,
+        b.version.as_deref().unwrap_or("None")
+    )
+}
+
+/// The Conflicts and Breaks between the `planned` packages and the ones on disk after
+/// the plan: the `planned` ones and the `installed` ones they do not replace. One line
+/// each.
+fn conflict_hits(installed: &Installed, planned: &[&Side]) -> Result<BTreeSet<String>> {
+    let names: BTreeSet<&str> = planned.iter().map(|s| s.name.as_str()).collect();
+    let kept = |i: &usize| {
+        installed
+            .sides
+            .get(*i)
+            .filter(|s| !names.contains(s.name.as_str()))
+    };
+    // Name -> the planned packages answering to it, with the version they answer with
+    // (None for an unversioned Provides).
+    let mut answers: HashMap<&str, Vec<(&Side, Option<&str>)>> = HashMap::new();
+    for s in planned {
+        answers
+            .entry(s.name.as_str())
+            .or_default()
+            .push((s, s.version.as_deref()));
+        for (name, version) in &s.provides {
+            answers
+                .entry(name.as_str())
+                .or_default()
+                .push((s, version.as_deref()));
+        }
+    }
+    let mut hits: BTreeSet<String> = BTreeSet::new();
+    // dpkg lets a package conflict with itself or with what it provides.
+    for a in planned {
+        for (kind, rel) in &a.against {
+            for &(b, version) in answers.get(rel.name.as_str()).map_or_default(Vec::as_slice) {
+                if b.name != a.name && rel.matches(version)? {
+                    hits.insert(hit(a, kind, rel, b));
+                }
+            }
+            for (i, version) in installed
+                .answers
+                .get(&rel.name)
+                .map_or_default(Vec::as_slice)
+            {
+                if let Some(b) = kept(i)
+                    && b.name != a.name
+                    && rel.matches(version.as_deref())?
+                {
+                    hits.insert(hit(a, kind, rel, b));
+                }
+            }
+        }
+    }
+    for (name, bs) in &answers {
+        for i in installed.against.get(*name).into_iter().flatten() {
+            let Some(a) = kept(i) else {
+                continue;
+            };
+            for (kind, rel) in a.against.iter().filter(|(_, r)| r.name == *name) {
+                for &(b, version) in bs {
+                    if b.name != a.name && rel.matches(version)? {
+                        hits.insert(hit(a, kind, rel, b));
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
