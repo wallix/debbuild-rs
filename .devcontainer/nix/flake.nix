@@ -59,9 +59,6 @@
             gnused
             findutils
             diffutils
-            # jemalloc's configure and build (tikv-jemalloc-sys)
-            gnumake
-            gawk
           ];
 
           binEnv = pkgs.buildEnv {

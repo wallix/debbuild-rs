@@ -34,8 +34,8 @@ tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 zstd-codec = "0.11.5"
 zstd-codec-cpu = "0.11.5"
-# The musl builds' allocator: musl's own is slow, and serializes threads (as ripgrep and vk).
-tikv-jemallocator = "0.7.0"
+# musl's allocator is slow and serializes allocations across threads.
+rsalloc = "0.2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -60,9 +60,7 @@ debbuild-rs-install.workspace = true
 debbuild-rs-pack.workspace = true
 debbuild-rs-strip.workspace = true
 nix = { workspace = true, features = ["fs"] }
-
-[target.'cfg(target_env = "musl")'.dependencies]
-tikv-jemallocator.workspace = true
+rsalloc.workspace = true
 
 [dev-dependencies]
 debbuild-rs-common.workspace = true

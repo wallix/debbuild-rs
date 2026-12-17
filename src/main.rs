@@ -12,9 +12,8 @@ use std::process::ExitCode;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use debbuild_rs_build::stage::Entry;
 
-#[cfg(target_env = "musl")]
 #[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static ALLOC: rsalloc::RsAlloc = rsalloc::RsAlloc;
 
 #[derive(Parser)]
 #[command(name = "debbuild-rs", version, about)]

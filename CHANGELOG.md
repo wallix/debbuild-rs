@@ -15,6 +15,8 @@ Changes:
   At `-z19`, four Bastion packages (43 to 226 MB) took a few seconds each to
   compress. Their total size fell by 6% compared with libzstd `-19`, though one
   package grew by 10%.
+- rsalloc, a Rust port of mimalloc, replaces jemalloc in the static musl binary
+  and the system allocator in all other builds.
 
 ## v0.3.1 - 2026-12-01
 
