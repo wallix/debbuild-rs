@@ -7,9 +7,10 @@
 //! that a staged tree and an epoch always give the same .deb, byte for byte. The epoch
 //! of a tree is the `SOURCE_DATE_EPOCH` it was staged with, recorded in staged.info:
 //! its data.tar was clamped to it, so any other epoch would make a .deb dpkg-deb
-//! never makes from the same build. The
-//! compressors always run multithreaded: their output does not depend on the number
-//! of threads.
+//! never makes from the same build.
+//!
+//! Thread count does not affect multithreaded xz or zstd-codec output.
+//! zstd-codec gives the same bytes across CPUs and uses up to 4 threads at `Strong`.
 //!
 //! Each tree is first checked as dpkg-deb --build checks a package tree (control file,
 //! maintainer script modes, conffiles present), its conffiles looked up in data.tar as
@@ -33,6 +34,10 @@ to DESTDIR as <package>_<version>_<architecture>.deb, and their paths printed, o
 line. They are compressed with the dpkg-deb options the rules gave dh_builddeb (default:
 xz -6), and their timestamps are clamped to the epoch: the same staged tree gives the
 same .deb.
+
+For zstd members, pack uses zstd-codec instead of libzstd. Levels 1-2 use Fast,
+3-8 Better, 9-12 Best, 13-19 Strong (up to 4 threads) and 20-22 Max. The bytes
+differ from dpkg-deb's but stay the same across CPUs and thread counts.
 
 The epoch is the SOURCE_DATE_EPOCH the tree was staged with, recorded in its
 staged.info; --epoch, if given, must be that one. Trees staged without a record take
@@ -241,17 +246,31 @@ impl Compression {
                 enc.finish()?;
             }
             Kind::Zstd => {
-                let level = i32::try_from(self.level.unwrap_or(3)).unwrap_or(i32::MAX);
-                let mut enc = zstd::stream::write::Encoder::new(out, level)?;
-                enc.multithread(threads)?;
-                io::copy(input, &mut enc)?;
-                enc.finish()?;
+                // compress_parallel needs the whole input as a slice.
+                let mut src = Vec::new();
+                input.read_to_end(&mut src)?;
+                let mut enc = zstd_codec_cpu::encoder(zstd_level(self.level.unwrap_or(3)));
+                let mut dst = Vec::new();
+                enc.compress_parallel(&src, &mut dst, threads as usize)?;
+                out.write_all(&dst)?;
             }
             Kind::None => {
                 io::copy(input, out)?;
             }
         }
         Ok(())
+    }
+}
+
+/// `Fast`, `Better` and `Best` are closest in speed to libzstd levels 1, 3 and 9
+/// respectively. `Strong` finds long-distance matches using up to 4 threads.
+fn zstd_level(level: u32) -> zstd_codec::Level {
+    match level {
+        ..=2 => zstd_codec::Level::Fast,
+        3..=8 => zstd_codec::Level::Better,
+        9..=12 => zstd_codec::Level::Best,
+        13..=19 => zstd_codec::Level::Strong,
+        _ => zstd_codec::Level::Max,
     }
 }
 

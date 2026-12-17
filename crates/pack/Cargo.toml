@@ -13,7 +13,8 @@ liblzma.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
-zstd.workspace = true
+zstd-codec.workspace = true
+zstd-codec-cpu.workspace = true
 
 [lints]
 workspace = true

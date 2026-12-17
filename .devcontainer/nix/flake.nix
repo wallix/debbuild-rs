@@ -2,7 +2,7 @@
   # The build toolchain, installed by .devcontainer/Dockerfile as `buildEnv`:
   #   - Rust with the host architecture's musl target, clippy and rustfmt, at the channel
   #     ../../rust-toolchain.toml pins (inline: a flake cannot read outside its directory).
-  #   - the musl cross gcc/binutils for the C of liblzma-sys and zstd-sys, and the host gcc
+  #   - musl cross gcc/binutils for liblzma-sys and host gcc
   #     for build scripts. ../../.cargo/config.toml selects them.
   #   - git, ca-certificates, cargo-audit, jq (test.sh lists the test binaries with it) and
   #     the shell tools the scripts run.

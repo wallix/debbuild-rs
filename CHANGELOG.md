@@ -3,6 +3,19 @@
 Each release has a `## vX.Y.Z - YYYY-MM-DD` section: the release workflow requires it and
 publishes it as the release notes. Changes waiting for a release go under `## Unreleased`.
 
+## Unreleased
+
+Changes:
+
+- `pack` replaces libzstd with zstd-codec 0.11 (safe Rust). Output is independent
+  of libzstd version, CPU and thread count. dpkg-deb levels 1-2 use Fast, 3-8
+  Better, 9-12 Best, 13-19 Strong (long-distance matches, up to 4 threads) and
+  20-22 Max. For zstd, `pack` reads all of `data.tar` into memory before compression.
+
+  At `-z19`, four Bastion packages (43 to 226 MB) took a few seconds each to
+  compress. Their total size fell by 6% compared with libzstd `-19`, though one
+  package grew by 10%.
+
 ## v0.3.1 - 2026-12-01
 
 Changes:
