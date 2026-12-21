@@ -24,13 +24,13 @@ debbuild-rs-install = { path = "crates/install" }
 debbuild-rs-pack = { path = "crates/pack" }
 debbuild-rs-strip = { path = "crates/strip" }
 flate2 = "1.1.11"
-indexmap = "2.14.2"
+indexmap = "2.15.0"
 liblzma = { version = "0.4.9", features = ["parallel", "static"] }
 md-5 = "0.11.0"
 nix = "0.32.0"
 rustix = { version = "1.1.6", features = ["fs"] }
 sha2 = "0.11.3"
-tar = { version = "0.4.46", default-features = false }
+tar = { version = "0.4.47", default-features = false }
 tempfile = "3.27.0"
 zstd-codec = "0.11.5"
 zstd-codec-cpu = "0.11.5"
